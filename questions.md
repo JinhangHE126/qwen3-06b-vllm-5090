@@ -1,6 +1,6 @@
 # Questions
 
-用於背誦。範圍先收第 1 週 serving 相關概念。每題先記「口述稿」，再記「要點」。
+用於背誦。範圍先收第 1 週 serving 相關概念，以及第 1 週實際做過的部署與壓測知識點。每題先記「口述稿」，再記「要點」。
 
 ---
 
@@ -87,13 +87,13 @@ TTFT 是 Time To First Token，從請求送出到第一個 token 出現的時間
 
 ITL 是 Inter-Token Latency，第一個 token 出來之後，後續 token 的平均間隔。用戶感覺出字順不順，主要看 ITL。
 
-Tokens/s 是整個服務每秒總共產出多少輸出 token。它看的是整台服務的總產能，不是單個用戶每秒看到多少字。單個用戶的出字速度要看 ITL。
+Tokens/s 是整個服務每秒總共產出多少輸出 token。它看的是整台服務的總產能，不是單個用戶每秒看到多少字。單個用戶的出字速度要看 ITL。我報告裡的 Tokens/s 用的是 output token throughput，也就是每秒輸出多少 token。並發 1 時這個值是 571.55；同一行還有 Total token throughput 857.33，那是把輸入 token 也算進去，面試時不要混用。
 
 ### 要點
 
 - TTFT：等多久看到第一個字。
 - ITL：後面多久出一個字。全稱是 Inter-Token Latency。
-- Tokens/s：服務每秒總共吐出多少 token。
+- Tokens/s：服務每秒總共吐出多少輸出 token。報告裡對應 output token throughput。
 - TTFT、ITL 看單個請求快不快；Tokens/s 看整台服務忙起來能做多少活。
 - 我的 BF16 基線：並發 1 時 TTFT 9.88 ms、ITL 1.68 ms、Tokens/s 571.55；並發 10 時 TTFT 16.48 ms、ITL 2.26 ms、Tokens/s 4205.20。
 
@@ -208,7 +208,7 @@ vLLM 的顯存主要分成兩塊：一塊放模型權重，一塊放 KV cache。
 
 第 1 週的目標是把 `Qwen3-0.6B` 部署成可呼叫服務，並留下 BF16 基線。
 
-我先用 `nvidia-smi` 確認 5090 可用。當時卡上還有既有服務，所以不是整卡獨佔。接著用 vLLM 啟動 BF16 服務，上下文上限 4096，端口 8000，並把顯存比例限制為 `--gpu-memory-utilization 0.22`。
+我先用 `nvidia-smi` 確認 5090 可用。當時卡上還有既有服務，所以不是整卡獨佔。接著用 Docker 跑 vLLM 映像，啟動 BF16 服務：模型是 `Qwen3-0.6B`，上下文上限 4096，端口 8000，並把顯存比例限制為 `--gpu-memory-utilization 0.22`。
 
 服務起來後，我先請求 `/v1/models`，確認返回的是 `Qwen/Qwen3-0.6B`。然後調通一次非流式聊天請求，再調通一次 Streaming，確認 token 能陸續返回。之後看了一眼 `/metrics`，確認服務有在記錄請求和 token 數。
 
@@ -217,7 +217,7 @@ vLLM 的顯存主要分成兩塊：一塊放模型權重，一塊放 KV cache。
 ### 要點
 
 - 確認 GPU，並承認當時非整卡獨佔。
-- 啟動 BF16 服務：`Qwen3-0.6B`、4096、端口 8000、顯存比例 0.22。
+- 用 Docker 啟動 BF16 服務：`Qwen3-0.6B`、4096、端口 8000、顯存比例 0.22。
 - 調通 `/v1/models`、非流式請求、Streaming。
 - 看過 `/metrics`。
 - 壓測並發 1 和 10。
@@ -264,7 +264,7 @@ vLLM 的顯存主要分成兩塊：一塊放模型權重，一塊放 KV cache。
 
 `num_requests_waiting` 看已經進來、但還沒開始處理、正在排隊的請求有多少。如果 10 人同時用時這個數字長時間大於 0，就表示開始排隊了。我那次手工檢查時是 0，表示當時沒人在等。
 
-`kv_cache_usage` 看 KV cache 用了多少比例。越接近滿，表示上下文占用越滿，再來長請求就更容易排隊。我手工檢查時是 0，表示當時沒有請求占著 cache。
+`kv_cache_usage` 看 KV cache 用了多少比例。我這次 `/metrics` 裡實際名字是 `vllm:kv_cache_usage_perc`。越接近滿，表示上下文占用越滿，再來長請求就更容易排隊。我手工檢查時是 0，表示當時沒有請求占著 cache。
 
 判斷 10 人開始排隊時，通常會一起看：`waiting` 上升、`kv_cache_usage` 很高、TTFT 明顯變長。第 1 週的不足是，這三個數只在手工請求後看過，沒有在壓測過程中持續記錄。
 
@@ -331,3 +331,238 @@ Streaming 體驗和 TTFT、ITL 有關：TTFT 決定用戶多久看到第一個�
 ### 背的時候抓住這一句
 
 非流式是等全部做完再返回，Streaming 是邊生成邊返回。
+
+---
+
+## 14. 你第 1 週實際是怎麼部署的？為什麼用 Docker，而不是直接在主機上 `vllm serve`？
+
+### 口述稿
+
+我第 1 週不是在主機 Python 環境裡直接跑 `vllm serve`，而是用 Docker 啟動官方 vLLM 映像。容器名是 `qwen3-06b-bf16`，掛上 GPU，把容器的 8000 映射到主機 8000，並把 Hugging Face 快取掛到主機目錄，避免每次重建容器都重新下載權重。
+
+我用 Docker，是因為這台 5090 是共用機器，主機上已經有其他服務。把實驗放進容器，可以固定 vLLM、PyTorch、CUDA 版本，也不容易改到主機環境。啟動時我還加了 `--ipc=host`，因為 vLLM 需要較大的共享記憶體。映像我後來用 digest 固定，避免 `latest` 漂移。
+
+容器裡真正占 GPU 的進程，在 `nvidia-smi` 裡叫 `VLLM::EngineCore`。這是 GPU 進程名，不是 Docker 容器名。容器名仍然是 `qwen3-06b-bf16`。
+
+### 要點
+
+- 實際部署路徑：Docker + `vllm/vllm-openai`，不是主機直接安裝。
+- 關鍵參數：`--gpus all`、`-p 8000:8000`、HF cache volume、`--ipc=host`。
+- 用 Docker 是為了隔離環境、固定版本，並避免改到共用主機。
+- 映像用 digest 固定，報告裡可復現。
+- `nvidia-smi` 看到的是 `VLLM::EngineCore`；`docker ps` 看到的是 `qwen3-06b-bf16`。
+
+### 背的時候抓住這一句
+
+第 1 週我是用 Docker 把 vLLM 服務跑起來，不是在主機上直接安裝。
+
+---
+
+## 15. 為什麼要先確認 GPU capability 是 `(12, 0)`？`no kernel image is available` 是什麼意思？
+
+### 口述稿
+
+5090 的 compute capability 是 12.0，也就是 `sm_120`。CUDA 程式能不能在這張卡上跑，不只看驅動裝好了沒有，還要看 PyTorch、vLLM 這些庫有沒有為 `sm_120` 編好 kernel。
+
+所以我啟動服務前，先在容器裡檢查：
+
+```text
+torch.cuda.get_device_capability(0)
+```
+
+我當時看到的是 `(12, 0)`，同時印出 PyTorch `2.14.0+cu130`、容器 CUDA `13.0`、vLLM `0.35.0`。這表示這份映像看得到 5090，而且 capability 正確。
+
+如果出現 `no kernel image is available for execution on the device`，意思是目前這份 CUDA kernel 不是為這張卡的架構編的。這時不該繼續下載模型或壓測，而要先換驅動、CUDA 或 vLLM / PyTorch 版本。主機驅動回報 CUDA 13.2，容器裡是 CUDA 13.0，這可以成立，因為驅動通常能向下相容；真正要對上的是 kernel 架構。
+
+### 要點
+
+- 5090 的 capability 是 `(12, 0)`，架構是 `sm_120`。
+- 驅動正常，不代表容器裡的 PyTorch / vLLM 一定能跑。
+- 先確認 capability，再啟動服務。
+- `no kernel image is available`：kernel 和 GPU 架構不合。
+- 我這次檢查通過後，才繼續部署。
+
+### 背的時候抓住這一句
+
+5090 要先確認 capability 是 `(12, 0)`；出現 `no kernel image` 就是 kernel 和這張卡不合。
+
+---
+
+## 16. BF16 是什麼？為什麼第 1 週要先做 BF16 基線？
+
+### 口述稿
+
+BF16 是 bfloat16，一種 16-bit 浮點格式。它的指數範圍比較接近 FP32，小數精度比 FP16 少一些。很多新模型訓練和推理都直接用 BF16，`Qwen3-0.6B` 這次第 1 週也是用 `--dtype bfloat16` 啟動。
+
+第 1 週先做 BF16，是為了留下對照基準。後面如果做 INT4 量化，速度、顯存、回答品質都要拿來和這組 BF16 數字比。如果一開始就量化，就不知道變化是量化造成的，還是部署方式造成的。
+
+BF16 不是最省顯存的格式。`Qwen3-0.6B` 的 checkpoint 大約 1.40 GiB，載入後權重大約 1.12 GiB。第 1 週模型很小，所以先求路徑跑通、數字可記錄，不先追求壓縮。
+
+### 要點
+
+- BF16：16-bit 浮點，指數範圍較大，精度低於 FP32。
+- 第 1 週啟動參數是 `--dtype bfloat16`。
+- BF16 基線是後面量化、微調對照的起點。
+- 先固定 BF16，才能判斷後續改動有沒有帶來差異。
+- 0.6B 用 BF16 也放得下，所以第 1 週先不量化。
+
+### 背的時候抓住這一句
+
+BF16 是第 1 週的對照基準；先把這組數字留下來，後面量化和微調才有得比。
+
+---
+
+## 17. Prefill 和 Decode 差在哪？它們和 TTFT、ITL 有什麼關係？
+
+### 口述稿
+
+一次生成通常分成兩段。Prefill 是先把整段輸入 prompt 算完，建立 KV cache。這一段計算比較重，而且要等它做完，才會吐出第一個 token。Decode 是之後一步一步生成：每次只新增一個 token，並讀取已有的 KV cache。
+
+所以 TTFT 主要受 prefill 影響，也包含排隊時間。Prompt 越長，prefill 越久，第一個字通常越慢出來。ITL 主要看 decode：第一個字出來之後，後續每個 token 隔多久。
+
+我第 1 週的短請求是輸入 64、輸出 128，prefill 很短，所以 TTFT 只有大約 10 到 16 ms。如果 10 個人都把 4096 context 用滿，prefill 會明顯變重，TTFT 和排隊都可能比這次基線差很多。
+
+### 要點
+
+- Prefill：處理完整段 prompt，建立 KV cache。
+- Decode：之後逐 token 生成。
+- TTFT 主要看排隊加 prefill。
+- ITL 主要看 decode 每一步有多快。
+- 短請求基線裡 prefill 很輕，不能直接代表長上下文。
+
+### 背的時候抓住這一句
+
+Prefill 決定第一個字多快出來，Decode 決定後面出字間隔。
+
+---
+
+## 18. 什麼叫 OpenAI 相容 API？第 1 週你實際打了哪些接口？
+
+### 口述稿
+
+OpenAI 相容 API 的意思是：服務對外提供和 OpenAI 相近的 HTTP 接口與 JSON 格式。客戶端只要改 `base_url`、模型名和請求內容，就能用常見的 OpenAI SDK 或 `curl` 來呼叫，不必為這個本地模型另寫一套協議。
+
+第 1 週我實際確認了這些接口：
+
+- `GET /v1/models`：確認服務活著，返回的模型是 `Qwen/Qwen3-0.6B`，`max_model_len` 是 4096。
+- `POST /v1/chat/completions`：做一次非流式聊天，再做一次 `stream: true` 的 Streaming。
+- `GET /metrics`：看請求數、排隊和 token 計數。
+- 壓測時走的是 `POST /v1/completions`，由 `vllm bench serve` 發送。
+
+聊天接口要傳 `messages`，completions 接口通常傳 `prompt`。兩者都算這個服務能提供的呼叫方式，但第 1 週的性能數字來自 completions 壓測，手工可用性驗證來自聊天接口。
+
+### 要點
+
+- OpenAI 相容：接口路徑和 JSON 格式接近 OpenAI，方便現成客戶端接入。
+- `/v1/models` 用來確認服務和模型名。
+- `/v1/chat/completions` 用來驗證聊天和 Streaming。
+- `/v1/completions` 用來做固定長度壓測。
+- `/metrics` 用來觀察 serving 狀態。
+
+### 背的時候抓住這一句
+
+OpenAI 相容就是用接近 OpenAI 的接口來呼叫本地模型；第 1 週我打通了 models、chat、completions 和 metrics。
+
+---
+
+## 19. 為什麼聊天請求要設 `enable_thinking: false`？這會怎樣影響第 1 週結果？
+
+### 口述稿
+
+`Qwen3` 系列預設可能先做一段 thinking，再給最終答案。Thinking 會多產出一些 token，也會讓延遲和輸出長度變長。如果有的請求開 thinking、有的關，後面比較速度就不公平。
+
+所以我第 1 週手工聊天驗證時，加了：
+
+```text
+"chat_template_kwargs": {"enable_thinking": false}
+```
+
+非流式那次回覆裡 `reasoning` 是 `null`，表示這次沒有走出一段可見的 thinking 內容。這樣比較能確認：服務本身能回聊天結果，而且這次延遲不是被長 thinking 拉長。
+
+限制是：壓測走的是 `/v1/completions`，沒有套同一套 chat template，也沒有設這個參數。所以手工聊天驗證和壓測數字，仍然不是完全同一種請求。
+
+### 要點
+
+- Qwen3 可能先 thinking，再給最終答案。
+- Thinking 會增加輸出長度和延遲。
+- 第 1 週手工請求關閉 thinking，是為了讓驗證更穩定。
+- 非流式回覆裡 `reasoning: null`，和關閉 thinking 一致。
+- 壓測路徑沒有同樣設置，結論要分開講。
+
+### 背的時候抓住這一句
+
+我關掉 Qwen3 thinking，是為了先驗證服務本身能不能穩定回覆，避免延遲被 thinking 干擾。
+
+---
+
+## 20. 壓測裡的 `--max-concurrency 10` 和 `request-rate: inf` 是什麼意思？
+
+### 口述稿
+
+`--max-concurrency 10` 表示客戶端最多同時保持 10 個未完成請求。有一個做完，才再補一個進去。這比較接近「大約 10 個人同時在用，每個人等自己的請求回來」。
+
+`request-rate: inf` 是 `vllm bench serve` 當時印出的流量設定，意思是不限制每秒新請求數量，只要並發名額空出來，就立刻再發下一個請求。這是閉環壓測：壓力由並發上限決定，不是由「每秒固定來幾個請求」決定。
+
+所以第 1 週的並發 10，測的是：在最多 10 路同時進行、請求尽快補滿的情況下，服務能不能跑完、延遲怎樣、吞吐多少。它不是在模擬真實上班時間裡，用戶每隔幾秒才問一句。
+
+並發 1 用 40 個 prompt，並發 10 用 100 個 prompt。兩者都成功跑完，失敗數是 0。
+
+### 要點
+
+- `max-concurrency`：同時最多有多少個請求在飛。
+- `request-rate: inf`：不限速，有空位就繼續發。
+- 這是閉環壓測，壓力由並發上限控制。
+- 並發 10 對應實驗裡「大約 10 人同時用」的近似。
+- 它不等於真實用戶到達率模型。
+
+### 背的時候抓住這一句
+
+`max-concurrency 10` 是最多同時 10 路，`request-rate inf` 是有空位就立刻再發請求。
+
+---
+
+## 21. 為什麼第 1 週要看 `nvidia-smi`？顯存為什麼幾乎沒隨並發上升？
+
+### 口述稿
+
+第 1 週看 `nvidia-smi`，是為了同時確認三件事：GPU 還在、既有服務沒被擠掉、vLLM 實際占用多少顯存。啟動前整卡大約已用 19694 MiB，剩餘約 12415 MiB。啟動後，既有服務仍大約 19614 MiB，`VLLM::EngineCore` 大約 7142 到 7164 MiB，整卡大約 26841 到 26863 MiB。
+
+並發從 1 到 10，vLLM 顯存只從大約 7144 MiB 升到 7164 MiB，幾乎沒變。原因是啟動時 vLLM 已經按 `--gpu-memory-utilization 0.22` 把權重和 KV cache 空間預留下來。後面多來幾個短請求，主要是使用已經留好的 KV cache，不會再按請求數重新向系統申請一大塊顯存。
+
+所以這次第 1 週的顯存結論是：服務能和既有負載共存，vLLM 占用大約 7.1 GB；短請求並發 10 沒有讓顯存明顯上漲。它不能說明滿 4096 context 時 cache 還很空，因為這次每個請求都很短。
+
+### 要點
+
+- `nvidia-smi` 用來確認共存、vLLM 占用和整卡用量。
+- 啟動後 vLLM 大約占用 7.1 GB。
+- 顯存先被預留，短請求並發上升時不一定再明顯增加。
+- 並發 10 時顯存幾乎不變，不代表 KV cache 壓力永遠很低。
+- 這次短請求遠沒用滿 4096，所以 cache 壓力不大。
+
+### 背的時候抓住這一句
+
+`nvidia-smi` 用來確認共存和實際占用；短請求並發上升時，顯存幾乎不變，是因為空間啟動時已經預留好了。
+
+---
+
+## 22. TPOT 和 ITL 差在哪？你報告為什麼主記 ITL？
+
+### 口述稿
+
+ITL 是 Inter-Token Latency，看相鄰兩個輸出 token 之間的間隔。TPOT 是 Time Per Output Token，通常表示第一個 token 之後，平均每個輸出 token 花多少時間。
+
+在很多 serving 報告裡，兩者會很接近，因為都在描述 decode 階段有多快。我這次壓測輸出裡，並發 1 的平均 TPOT 和平均 ITL 都是 1.68 ms；並發 10 的平均 TPOT 和平均 ITL 都是 2.26 ms。差別比較容易出現在百分位：並發 10 時 P95 TPOT 是 2.28 ms，P95 ITL 是 2.58 ms。
+
+實驗計畫要求記錄 ITL，所以基線表主記 ITL。面試時可以補一句：這次平均 TPOT 和平均 ITL 幾乎一樣，都在描述出字速度；我按實驗要求以 ITL 為準。
+
+### 要點
+
+- ITL：相鄰輸出 token 的間隔。
+- TPOT：第一個 token 之後，平均每個輸出 token 的時間。
+- 兩者都主要反映 decode 速度。
+- 這次平均數幾乎相同：並發 1 為 1.68 ms，並發 10 為 2.26 ms。
+- 報告主記 ITL，是因為第 1 週產出要求記 ITL。
+
+### 背的時候抓住這一句
+
+TPOT 和 ITL 都在看出字快不快；我這次平均數幾乎一樣，報告按要求主記 ITL。
